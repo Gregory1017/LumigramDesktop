@@ -17,6 +17,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/premium_preview_box.h"
 #include "boxes/share_box.h"
 #include "boxes/sticker_creator_box.h"
+#include "boxes/sticker_set_cover.h"
 #include "chat_helpers/compose/compose_show.h"
 #include "chat_helpers/stickers_list_widget.h"
 #include "chat_helpers/stickers_lottie.h"
@@ -79,13 +80,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtWidgets/QApplication>
 #include <QtSvg/QSvgRenderer>
-
-// AyuGram includes
-#include "ayu/ayu_settings.h"
-#include "ayu/utils/telegram_helpers.h"
-#include "data/data_user.h"
-#include "styles/style_ayu_styles.h"
-
 
 namespace {
 
@@ -272,7 +266,7 @@ void AddTextWithBadge(
 		return base::EventFilterResult::Continue;
 	});
 	content->paintRequest() | rpl::on_next([=] {
-		auto p = Painter(content);
+		auto p = QPainter(content);
 		const auto active = button->isOver() || button->isDown();
 		p.setFont(font);
 		p.setPen(active ? st.textFgOver : st.textFg);
@@ -471,6 +465,7 @@ public:
 	[[nodiscard]] QString shortName() const;
 	[[nodiscard]] bool isEmojiSet() const;
 	[[nodiscard]] uint64 setId() const;
+	[[nodiscard]] StickerSetIdentifier setIdentifier() const;
 	[[nodiscard]] int count() const {
 		return int(_pack.size());
 	}
@@ -507,6 +502,7 @@ public:
 	}
 
 	void applySet(const TLStickerSet &set);
+	void chooseCover() { _cover.chooseImage(); }
 	void setOuterContainer(
 		QPointer<QWidget> container,
 		Fn<int()> boxTop);
@@ -541,7 +537,7 @@ private:
 	[[nodiscard]] QSize boundingBoxSize() const;
 
 	void paintSticker(
-		Painter &p,
+		QPainter &p,
 		int index,
 		QPoint position,
 		bool paused,
@@ -664,6 +660,7 @@ private:
 	base::Timer _updateItemsTimer;
 
 	StickerSetIdentifier _input;
+	StickerSetCover _cover;
 	QMargins _padding;
 
 	mtpRequestId _installRequest = 0;
@@ -705,8 +702,10 @@ StickerSetBox::StickerSetBox(
 StickerSetBox::StickerSetBox(
 	QWidget *parent,
 	std::shared_ptr<ChatHelpers::Show> show,
-	not_null<Data::StickersSet*> set)
+	not_null<Data::StickersSet*> set,
+	bool startEditing)
 : StickerSetBox(parent, std::move(show), set->identifier(), set->type()) {
+	_startEditing = startEditing;
 }
 
 base::weak_qptr<Ui::BoxContent> StickerSetBox::Show(
@@ -790,32 +789,10 @@ void StickerSetBox::prepare() {
 	_inner->setArchived(
 	) | rpl::on_next([=](uint64 setId) {
 		const auto type = _inner->setType();
-		if (type == Data::StickersType::Emoji) {
-			return;
-		}
-
 		showToast((type == Data::StickersType::Masks)
 			? tr::lng_masks_has_been_archived(tr::now)
 			: tr::lng_stickers_has_been_archived(tr::now));
-
-		auto &order = (type == Data::StickersType::Masks)
-			? _session->data().stickers().maskSetsOrderRef()
-			: _session->data().stickers().setsOrderRef();
-		const auto index = order.indexOf(setId);
-		if (index != -1) {
-			order.removeAt(index);
-
-			auto &local = _session->local();
-			if (type == Data::StickersType::Masks) {
-				local.writeInstalledMasks();
-				local.writeArchivedMasks();
-			} else {
-				local.writeInstalledStickers();
-				local.writeArchivedStickers();
-			}
-		}
-
-		_session->data().stickers().notifyUpdated(type);
+		_session->data().stickers().archiveLocally(setId);
 
 		closeBox();
 	}, lifetime());
@@ -854,6 +831,11 @@ void StickerSetBox::handleError(Error error) {
 }
 
 void StickerSetBox::updateTitleAndButtons() {
+	if (_inner->loaded()
+		&& base::take(_startEditing)
+		&& _inner->amSetCreator()) {
+		_inner->setReorderState(true);
+	}
 	setTitle(_inner->title());
 	updateButtons();
 }
@@ -901,6 +883,12 @@ void StickerSetBox::updateButtons() {
 						raw->applySet(set);
 					}
 				};
+				if (_inner->setType() != Data::StickersType::Emoji) {
+					menu->addAction(
+						tr::lng_sticker_cover_change(tr::now),
+						[=] { _inner->chooseCover(); },
+						&st::menuIconPhoto);
+				}
 				menu->addAction(
 					tr::lng_stickers_context_edit_name(tr::now),
 					[=] {
@@ -922,14 +910,16 @@ void StickerSetBox::updateButtons() {
 				return Filler(nullptr);
 			}
 			const auto data = &_session->data();
-			return Filler([=, show = _show, set = _set](
-					not_null<Ui::PopupMenu*> menu) {
+			const auto set = _inner->setIdentifier();
+			const auto type = _inner->setType();
+			return Filler([=, show = _show](not_null<Ui::PopupMenu*> menu) {
 				const auto weak = base::weak_qptr<StickerSetBox>(this);
 				const auto deleteEveryone = [=] {
 					const auto confirm = [=](Fn<void()> close) {
 						Api::DeleteStickerSet(
 							&data->session(),
 							set,
+							type,
 							[=] {
 								if (const auto strong = weak.get()) {
 									strong->closeBox();
@@ -1004,52 +994,6 @@ void StickerSetBox::updateButtons() {
 				menu->addAction(std::move(item));
 			});
 		}();
-		const auto addPackIdActions = [=](not_null<Ui::PopupMenu*> menu) {
-			if (type != Data::StickersType::Stickers
-				&& type != Data::StickersType::Emoji) {
-				return;
-			}
-			const auto weak = base::make_weak(this);
-			const auto session = _session;
-			const auto setId = _inner->setId();
-			const auto ownerId = setId >> 32;
-
-			menu->addAction(tr::ayu_MessageDetailsPackOwnerPC(tr::now), [=] {
-				if (!weak) {
-					return;
-				}
-				searchUserById(ownerId, session, [=](
-						const QString &username,
-						PeerData *user) {
-					const auto strong = weak.get();
-					if (!strong) {
-						return;
-					} else if (!user) {
-						QGuiApplication::clipboard()->setText(
-							QString::number(ownerId));
-						strong->showToast(tr::ayu_IDCopiedToast(tr::now));
-						return;
-					}
-					if (const auto window = session->tryResolveWindow()) {
-						const auto widget = window->widget();
-						if (const auto controller = widget->sessionController()) {
-							controller->showPeer(user);
-						}
-					}
-				});
-			}, &st::menuIconProfile);
-
-			const auto &settings = AyuSettings::getInstance();
-			if (settings.showPeerId() != PeerIdDisplay::Hidden) {
-				menu->addAction(tr::ayu_ContextCopyID(tr::now), [=] {
-					if (const auto strong = weak.get()) {
-						QGuiApplication::clipboard()->setText(
-							QString::number(setId));
-						strong->showToast(tr::ayu_IDCopiedToast(tr::now));
-					}
-				}, &st::menuIconCopy);
-			}
-		};
 		if (_inner->notInstalled()) {
 			if (!_session->premium()
 				&& _session->premiumPossible()
@@ -1161,7 +1105,6 @@ void StickerSetBox::updateButtons() {
 				if (fillSetCreatorFooter) {
 					fillSetCreatorFooter(raw);
 				}
-				addPackIdActions(raw);
 				raw->setForcedOrigin(
 					Ui::PanelAnimation::Origin::TopRight);
 				top->setForceRippled(true);
@@ -1207,6 +1150,7 @@ StickerSetBox::Inner::Inner(
 , _premiumMark(_session, st::stickersPremiumLock)
 , _updateItemsTimer([=] { updateItems(); })
 , _input(set)
+, _cover(_show, set, [=](const TLStickerSet &result) { applySet(result); })
 , _padding((type == Data::StickersType::Emoji)
 	? st::emojiSetPadding
 	: st::stickersPadding)
@@ -1289,22 +1233,10 @@ void StickerSetBox::Inner::applySet(const TLStickerSet &set) {
 		_setThumbnailDocumentId
 			= setData.vthumb_document_id().value_or_empty();
 		_amSetCreator = setData.is_creator();
-		_setThumbnail = [&] {
-			if (const auto thumbs = setData.vthumbs()) {
-				for (const auto &thumb : thumbs->v) {
-					const auto result = Images::FromPhotoSize(
-						_session,
-						setData,
-						thumb);
-					if (result.location.valid()) {
-						_setThumbnailType
-							= Data::ThumbnailTypeFromPhotoSize(thumb);
-						return result;
-					}
-				}
-			}
-			return ImageWithLocation();
-		}();
+		_setThumbnail = Data::PickStickersSetThumbnail(
+			_session,
+			setData,
+			_setThumbnailType);
 		const auto &sets = owner->stickers().sets();
 		const auto it = sets.find(_setId);
 		if (it != sets.cend()) {
@@ -1770,7 +1702,7 @@ void StickerSetBox::Inner::chosen(
 	const auto animation = options.scheduled
 		? Ui::MessageSendingAnimationFrom()
 		: messageSentAnimationInfo(index, sticker);
-
+	options.fromStickerSet = true;
 	_show->processChosenSticker({
 		.document = sticker,
 		.options = options,
@@ -1811,25 +1743,61 @@ void StickerSetBox::Inner::contextMenuEvent(QContextMenuEvent *e) {
 		this,
 		st::popupMenuWithIcons);
 	const auto details = _show->sendMenuDetails();
+	if (amSetCreator()) {
+		const auto emoji = (setType() == Data::StickersType::Emoji);
+		const auto &element = _elements[index];
+		const auto animatedBytes = (element.webm && element.documentMedia)
+			? element.documentMedia->bytes()
+			: QByteArray();
+		const auto useBytes = !animatedBytes.isEmpty();
+		const auto lottieBytes = (element.lottie && element.documentMedia)
+			? element.documentMedia->bytes()
+			: QByteArray();
+		const auto useTgs = !lottieBytes.isEmpty();
+		auto frame = QImage();
+		if (!emoji && !useBytes && !useTgs) {
+			if (element.lottie && element.lottie->ready()) {
+				frame = element.lottie->frame();
+			} else if (element.webm && element.webm->started()) {
+				const auto size = ChatHelpers::ComputeStickerSize(
+					chosenDocument,
+					boundingBoxSize());
+				frame = element.webm->current(
+					{ .frame = size, .keepAlpha = true },
+					crl::now());
+			} else if (element.documentMedia
+				&& element.documentMedia->getStickerSmall()) {
+				frame = element.documentMedia->getStickerSmall()->original();
+			}
+		}
+		_menu->addAction(
+			tr::lng_sticker_cover_use(tr::now),
+			[=] {
+				if (emoji) {
+					_cover.selectDocument(chosenDocument->id);
+				} else if (useBytes) {
+					_cover.useAnimated(animatedBytes);
+				} else if (useTgs) {
+					_cover.useTgs(lottieBytes, QSize(100, 100));
+				} else {
+					_cover.useImage(frame);
+				}
+			},
+			&st::menuIconPhoto)->setEnabled(
+				emoji || useBytes || useTgs || !frame.isNull());
+	}
 	if (setType() == Data::StickersType::Emoji) {
 		EmojiStatusMenu::AddSetAsStatusAction(
 			Ui::Menu::CreateAddActionCallback(_menu.get()),
 			_show,
 			chosenDocument,
 			&st::menuIconEmoji);
+
 		const auto text = PrepareTextFromEmoji(chosenDocument);
 		if (!text.empty()) {
 			_menu->addAction(tr::lng_mediaview_copy(tr::now), [=] {
 				TextUtilities::SetClipboardText(text);
 			}, &st::menuIconCopy);
-
-			const auto &settings = AyuSettings::getInstance();
-			if (settings.showPeerId() != PeerIdDisplay::Hidden) {
-				const auto id = chosenDocument->id;
-				_menu->addAction(tr::ayu_ContextCopyID(tr::now), [=] {
-					QGuiApplication::clipboard()->setText(QString::number(id));
-				}, &st::menuIconCopy);
-			}
 		}
 		if (!amSetCreator()) {
 			Api::AddAddToEmojiSetAction(
@@ -1946,7 +1914,7 @@ void StickerSetBox::Inner::fillDeleteStickerBox(
 	}
 	sticker->paintRequest(
 	) | rpl::on_next([=] {
-		auto p = Painter(sticker);
+		auto p = QPainter(sticker);
 		if ([[maybe_unused]] const auto strong = weak.get()) {
 			const auto paused = On(PowerSaving::kStickersPanel)
 				|| show->paused(ChatHelpers::PauseReason::Layer);
@@ -2147,7 +2115,7 @@ int StickerSetBox::Inner::stickerFromGlobalPos(const QPoint &p) const {
 }
 
 void StickerSetBox::Inner::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	_repaintScheduled = false;
 
@@ -2222,6 +2190,10 @@ bool StickerSetBox::Inner::isEmojiSet() const {
 
 uint64 StickerSetBox::Inner::setId() const {
 	return _setId;
+}
+
+StickerSetIdentifier StickerSetBox::Inner::setIdentifier() const {
+	return { .id = _setId, .accessHash = _setAccessHash };
 }
 
 QSize StickerSetBox::Inner::boundingBoxSize() const {
@@ -2428,7 +2400,7 @@ void StickerSetBox::Inner::shakeTransform(
 }
 
 void StickerSetBox::Inner::paintSticker(
-		Painter &p,
+		QPainter &p,
 		int index,
 		QPoint position,
 		bool paused,
@@ -2478,21 +2450,6 @@ void StickerSetBox::Inner::paintSticker(
 		(_singleSize.width() - size.width()) / 2,
 		(_singleSize.height() - size.height()) / 2);
 	auto lottieFrame = QImage();
-
-	if (sticker->setType == Data::StickersType::Stickers) {
-		auto path = QPainterPath();
-		path.addRoundedRect(
-			QRectF(innerPos, size),
-			st::stickerRoundingSize,
-			st::stickerRoundingSize);
-
-		p.save();
-
-		p.setRenderHint(QPainter::Antialiasing, true);
-		p.setClipPath(path);
-		p.setRenderHint(QPainter::Antialiasing, false);
-	}
-
 	if (element.emoji) {
 		element.emoji->paint(p, {
 			.textColor = st::windowFg->c,
@@ -2518,7 +2475,7 @@ void StickerSetBox::Inner::paintSticker(
 				paused ? 0 : now));
 	} else if (const auto image = media->getStickerSmall()) {
 		const auto pixmap = image->pix(size);
-		p.drawPixmapLeft(innerPos, width(), pixmap);
+		Ui::DrawPixmapLeft(p, innerPos, width(), pixmap);
 		if (premium) {
 			lottieFrame = pixmap.toImage().convertToFormat(
 				QImage::Format_ARGB32_Premultiplied);
@@ -2530,11 +2487,6 @@ void StickerSetBox::Inner::paintSticker(
 			QRect(innerPos, size),
 			_pathGradient.get());
 	}
-
-	if (sticker->setType == Data::StickersType::Stickers) {
-		p.restore();
-	}
-
 	if (premium) {
 		_premiumMark.paint(
 			p,
@@ -2993,3 +2945,14 @@ void StickerSetBox::Inner::startAdaptStickerToEmojiFlow() {
 }
 
 StickerSetBox::Inner::~Inner() = default;
+
+void ShowRenameStickerSet(
+		std::shared_ptr<ChatHelpers::Show> show,
+		const StickerSetIdentifier &set) {
+	show->showBox(
+		Box(
+			ChangeSetNameBox,
+			&show->session().data(),
+			set,
+			[](MTPmessages_StickerSet) {}));
+}
